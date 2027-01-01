@@ -785,7 +785,7 @@ function buildGlbCar(paint, opts) {
   return { root, tilt, model, wheels: [], blinkers: [], h: proto.h, isSuv: proto === suvProto };
 }
 // scale a scan either to a length along z (cars) or to a height (the truck, so a kickflip can clear it)
-function makeProto(gltf, name, length, { yaw = GLB_YAW, height: fitH = 0 } = {}) {
+function makeProto(gltf, name, length, { yaw = GLB_YAW, height: fitH = 0, width: fitW = 0 } = {}) {
   let src = null;
   gltf.scene.traverse(o => { if (o.isMesh && !src) src = o; });
   if (!src) return null;
@@ -793,7 +793,7 @@ function makeProto(gltf, name, length, { yaw = GLB_YAW, height: fitH = 0 } = {})
   geo.rotateY(yaw);
   geo.computeBoundingBox();
   const bb = geo.boundingBox;
-  const k = fitH ? fitH / (bb.max.y - bb.min.y) : length / (bb.max.z - bb.min.z);
+  const k = fitW ? fitW / (bb.max.x - bb.min.x) : fitH ? fitH / (bb.max.y - bb.min.y) : length / (bb.max.z - bb.min.z);
   // read now: translate/scale below rewrite the box in place
   const height = (bb.max.y - bb.min.y) * k, sizeX = (bb.max.x - bb.min.x) * k, sizeZ = (bb.max.z - bb.min.z) * k;
   geo.translate(-(bb.min.x + bb.max.x) / 2, -bb.min.y, -(bb.min.z + bb.max.z) / 2);
@@ -821,8 +821,9 @@ function useSuv(gltf) { suvProto = makeProto(gltf, 'suv', SUV_L); }
 // the scan already lies along x, which is exactly how it parks: broadside across the lane
 // steel coil: the scan is squashed and short, so it is made round and stretched 1.6x along its axis,
 // then turned so it rolls along the road (axis across the lane)
-const COIL_CROSS = 9;                   // truck crossing speed, m/s
-const COIL_R = 1.35, COIL_STRETCH = 2.2, COIL_DROP_Z = -90;   // where the coil leaves the truck: close enough to read clearly
+const COIL_CROSS = 6, COIL_PULL = 5;    // truck crossing speed, m/s, and how hard it pulls away once the load is loose, m/s2
+const COIL_G = 17, COIL_MU = 0.75;      // gravity and ground friction for the falling coil
+const COIL_R = 1.35, COIL_STRETCH = 2.2, COIL_LAND_Z = 78;   // metres ahead where it hits the road: close enough to read clearly
 const coilMat = shared(new THREE.MeshStandardMaterial({ color: 0xa7b0ba, metalness: 0.85, roughness: 0.32 }));
 let coilGeo = (() => { const g = new THREE.CylinderGeometry(COIL_R, COIL_R, 2.1, 32); g.rotateZ(Math.PI / 2); return shared(g); })();
 let COIL_W = 2.1;
@@ -842,23 +843,76 @@ function useCoil(gltf) {
   COIL_W = W * k * COIL_STRETCH;
   coilGeo = shared(g);
 }
-// flatbed coil carrier: an untextured scan, cab at -x, flat bed over the rear two thirds
+// The coil's fall, worked out once as a rigid body in the plane of the truck's travel (u along it, h up) and played back.
+// The truck pulls away from under a loose coil: the coil keeps the speed it had, slides back over the deck, tips off the
+// tail, and flies on sideways at road speed until the ground stops it. u = 0 is the deck's tail edge at the start.
+function bakeCoilFall(R, L, top, gap) {
+  const a = L / 2, b = R, I = (3 * R * R * 1.25 + L * L) / 12, g = COIL_G, H = 1 / 480, EVERY = 4;
+  let u = gap + a, h = top + b, f = 0, vu = COIL_CROSS, vh = 0, w = 0, t = 0, still = 0, air = false;
+  const path = [], hits = [], out = { path, hits, step: H * EVERY, exit: 0, land: 0, end: 0 };
+  // one contact: push the coil at point (pu, ph) along normal (nu, nh), against something moving at su
+  const contact = (pu, ph, nu, nh, depth, su, mu, e) => {
+    const ru = pu - u, rh = ph - h;
+    const cu = vu - w * rh - su, ch = vh + w * ru, vn = cu * nu + ch * nh;
+    const rn = ru * nh - rh * nu, tu = -nh, th = nu, rt = ru * th - rh * tu;
+    let jn = Math.max(0, (-(vn < -1 ? 1 + e : 1) * vn + Math.max(0, depth - 0.004) * 40) / (1 + rn * rn / I));
+    const jt = clamp(-(cu * tu + ch * th) / (1 + rt * rt / I), -mu * jn, mu * jn);
+    vu += jn * nu + jt * tu; vh += jn * nh + jt * th; w += (jn * rn + jt * rt) / I;
+    return vn;
+  };
+  for (let n = 0; n < 480 * 6; n++, t += H) {
+    const tail = COIL_CROSS * t + COIL_PULL * t * t / 2, tv = COIL_CROSS + COIL_PULL * t;
+    if (n % EVERY === 0) path.push([u, h, f, tail]);
+    vh -= g * H;
+    const c = Math.cos(f), s = Math.sin(f);
+    let down = 0;
+    for (const [x, y] of [[-a, -b], [a, -b], [-a, b], [a, b]]) {
+      const pu = u + x * c - y * s, ph = h + x * s + y * c;
+      if (ph < 0) {
+        const vn = contact(pu, ph, 0, 1, -ph, 0, COIL_MU, 0.12); down++;
+        if (!out.land) out.land = t;
+        if (vn < -1) hits.push([t, pu, -vn]);
+      } else if (pu > tail && ph < top && ph > top - 0.4) contact(pu, ph, 0, 1, top - ph, tv, 0.04, 0);
+    }
+    // the deck's tail edge under the coil's side, while it tips
+    const du = tail - u, dh = top - h, lx = du * c + dh * s, ly = -du * s + dh * c;
+    if (Math.abs(lx) < a && ly > -b && ly < 0) contact(tail, top, -s, c, ly + b, tv, 0.04, 0);
+    if (!out.exit && u < tail) out.exit = t;
+    u += vu * H; h += vh * H; f += w * H;
+    still = down && Math.abs(vu) + Math.abs(vh) + Math.abs(w) < 0.12 && Math.abs(f) < 0.03 ? still + 1 : 0;
+    if (still > 24) break;
+  }
+  out.end = t; out.rest = u;
+  return out;
+}
+// flatbed coil carrier: cab at -x, a walled deck behind it. The tailgate is cut out of the scan and hung on the deck's
+// tail edge, so the coil can knock it open. Deck height and gate position are fractions read off the scan.
+let coilFall = null;                    // baked on first use, once the scans' sizes are known
+const coilLand = () => Math.max(COIL_LAND_Z, speed * 1.5);   // where it lands, leaving time to react at any speed
+const coilSpawnZ = () => Math.min(SPAWN_Z, -coilLand() - speed * 2);
 let flatbedProto = null;
 const FLATBED_L = 13.5;                 // long enough for three big coils nose to tail
-const flatbedMat = shared(new THREE.MeshStandardMaterial({ color: 0xd9dee6, roughness: 0.5, metalness: 0.2 }));   // same tone as the container truck
+const DECK_H = 0.359, GATE_X = 0.9912;
 function useFlatbed(gltf) {
-  let src = null;
-  gltf.scene.traverse(o => { if (o.isMesh && !src) src = o; });
-  if (!src) return;
-  const g = src.geometry.clone();
-  g.computeBoundingBox();
-  const bb = g.boundingBox, L = bb.max.x - bb.min.x, H = bb.max.y - bb.min.y, k = FLATBED_L / L;
-  const bedTop = H * 0.465 * k;                      // deck height read off the scan's side profile
-  const bedFrom = (-0.5 + 0.33) * FLATBED_L, bedTo = 0.48 * FLATBED_L;
-  g.translate(-(bb.min.x + bb.max.x) / 2, -bb.min.y, -(bb.min.z + bb.max.z) / 2);
-  g.scale(k, k, k);
-  g.computeVertexNormals();
-  flatbedProto = { geo: shared(g), mat: flatbedMat, bedTop, bedFrom, bedTo };
+  const p = makeProto(gltf, 'flatbed', 0, { yaw: 0, width: FLATBED_L });
+  if (!p) return;
+  const top = p.h * DECK_H, tail = FLATBED_L * (GATE_X - 0.5), pos = p.geo.attributes.position, idx = p.geo.index.array, body = [], gate = [];
+  for (let i = 0; i < idx.length; i += 3) {
+    const a = idx[i], b = idx[i + 1], c = idx[i + 2];
+    const x = (pos.getX(a) + pos.getX(b) + pos.getX(c)) / 3, h = (pos.getY(a) + pos.getY(b) + pos.getY(c)) / 3;
+    (x > tail - 0.01 && h > top - 0.02 ? gate : body).push(a, b, c);
+  }
+  const part = list => { const g = p.geo.clone(); g.setIndex(list); return g; };
+  // the scan's attributes are interleaved, so the gate's vertices are copied out one by one
+  const gateGeo = new THREE.BufferGeometry();
+  for (const [name, n] of [['position', 3], ['normal', 3], ['uv', 2]]) {
+    const at = p.geo.attributes[name], out = [];
+    for (const i of gate) { out.push(at.getX(i), at.getY(i)); if (n > 2) out.push(at.getZ(i)); }
+    gateGeo.setAttribute(name, new THREE.Float32BufferAttribute(out, n));
+  }
+  gateGeo.translate(-tail, -top, 0);
+  p.mat.envMapIntensity = 0.5; p.mat.color.setHex(0xc2c2c2);   // the scan's own green reads pale under the studio light
+  flatbedProto = { geo: shared(part(body)), gate: shared(gateGeo), mat: p.mat, bedTop: top, tail };
 }
 // tunnel barricade: a black-and-yellow steel frame, long side across the lane
 let barricadeProto = null;
@@ -1349,73 +1403,68 @@ function spawnObstacle(kind, z) {
       o.suv.wheels.forEach(w => { w.spin.rotation.x -= Math.abs(o.x - was) / WHEEL_R; });
     };
   } else if (kind === 'coil') {
-    // a truck crosses far ahead; a steel coil slips off its tail over the lane, bounces, and rolls at the car
+    // a truck crosses far ahead; its rear coil comes loose, slides off the tail still carrying the truck's sideways speed,
+    // lands tail-first, skids to rest in the lane, and rolls at the car
     const d = Math.random() < 0.5 ? 1 : -1;
     const flip = d > 0 ? -1 : 1;                     // cab sits at -x in the scans; turn it to lead
+    const { bedTop: top, tail } = flatbedProto, GAP = 0.35, b = tail - GAP - COIL_W / 2;
     const rig = new THREE.Group(); root.add(rig);
-    let top, tail;
-    if (flatbedProto) {
-      const truck = new THREE.Mesh(flatbedProto.geo, flatbedProto.mat);
-      truck.castShadow = true; truck.receiveShadow = true;
-      if (flip < 0) truck.rotation.y = Math.PI;
-      rig.add(truck, groundShade(FLATBED_L - 0.4, 2.3));
-      top = flatbedProto.bedTop;
-      // three coils packed end to end along the deck, eyes fore and aft; the rearmost one comes loose
-      const b = flatbedProto.bedTo - COIL_W / 2 - 0.1;
-      for (let i = 1; i <= 2; i++) {
-        const c = new THREE.Mesh(coilGeo, coilMat); c.castShadow = true;
-        c.position.set(flip * (b - COIL_W * i), top + COIL_R, 0); rig.add(c);
-      }
-      tail = flip * b;
-    } else {
-      const truck = truckProto ? new THREE.Mesh(truckProto.geo, truckProto.mat) : box(11, 2.6, 2.5, trailerMat);
-      if (!truckProto) truck.position.y = 1.3;
-      if (truckProto && flip < 0) truck.rotation.y = Math.PI;
-      truck.castShadow = true; truck.receiveShadow = true;
-      const len = truckProto ? truckProto.sizeX : 11;
-      rig.add(truck, groundShade(len - 0.4, 2.3));
-      top = truckProto ? truckProto.h : 2.6;
-      tail = -d * (len / 2 - 1.4);
+    const truck = new THREE.Mesh(flatbedProto.geo, flatbedProto.mat), gate = new THREE.Mesh(flatbedProto.gate, flatbedProto.mat);
+    truck.castShadow = truck.receiveShadow = gate.castShadow = true;
+    gate.position.set(tail, top, 0); truck.add(gate);
+    if (flip < 0) truck.rotation.y = Math.PI;
+    rig.add(truck, groundShade(FLATBED_L - 0.4, 2.9));
+    // two more stay strapped ahead of it, eyes fore and aft
+    for (let i = 1; i <= 2; i++) {
+      const c = new THREE.Mesh(coilGeo, coilMat); c.castShadow = c.receiveShadow = true;
+      c.position.set(flip * (b - (COIL_W + 0.12) * i), top + COIL_R, 0); rig.add(c);
     }
     const coil = new THREE.Mesh(coilGeo, coilMat); coil.castShadow = true; coil.receiveShadow = true;
+    coil.rotation.order = 'ZYX';                     // spin about its own axis first, then the tilt of the fall
     const coilShade = groundShade(COIL_W, 1.2); coilShade.visible = false;
     root.add(coil, coilShade);
-    const st = { phase: 'ride', tx: -d * 40, tz: 0, cx: 0, cy: top + COIL_R, vx: 0, vy: 0, roll: 0, spin: 0 };
-    o.x = 0; o.hw = COIL_W / 2; o.hd = COIL_R; o.h = 0; o.rollV = 0; o.st = st;
+    if (!coilFall || coilFall.key !== COIL_W + '/' + top) { coilFall = bakeCoilFall(COIL_R, COIL_W, top, GAP); coilFall.key = COIL_W + '/' + top; }
+    const fall = coilFall, x0 = -d * fall.rest;      // the whole fall is placed so that it comes to rest mid-lane
+    const looseZ = -coilLand() - speed * fall.land;  // the strap goes early enough for the coil to land at that distance
+    const st = { t: -1, tz: 0, cx: 0, cy: top + COIL_R, roll: 0, spin: 0, hit: 0, gate: 0, gateV: 0 };
+    o.x = 0; o.hw = COIL_W / 2; o.hd = COIL_R; o.h = 0;
+    // only where the coil really is: still up on the truck, or off to the side, it cannot be hit
+    o.collide = () => st.t > fall.exit && Math.abs(st.cx) < COIL_W / 2 + 0.95 && y + 0.06 < st.cy + COIL_R && y + CAR_TOP > st.cy - COIL_R;
     o.update = dt => {
-      // the crossing is timed to the road, so the tail passes over the lane exactly at COIL_DROP_Z
-      if (st.phase === 'ride') st.tx = -tail + d * COIL_CROSS * (o.z - COIL_DROP_Z) / Math.max(speed, 10);
-      else st.tx += d * COIL_CROSS * dt;
-      st.tz -= st.roll * dt;                 // the truck stays put on the road while the root follows the coil
-      rig.position.set(st.tx, 0, st.tz);
-      if (st.phase === 'ride') {
-        st.cx = st.tx + tail;
-        coil.position.set(st.cx, st.cy, st.tz);
-        if (o.z >= COIL_DROP_Z) { st.phase = 'fall'; st.vx = d * 3; }
-      } else {
-        st.vx *= Math.exp(-3 * dt); st.cx += st.vx * dt; st.cx += (0 - st.cx) * Math.min(1, dt * 2.5);
-        if (st.phase === 'fall') {
-          st.vy -= 26 * dt; st.cy += st.vy * dt;
-          if (st.cy <= COIL_R) {
-            st.cy = COIL_R;
-            for (let i = 0; i < 16; i++) emit(o.x + st.cx + rand(-1, 1), 0.2, o.z + rand(-0.8, 0.8), rand(-3, 3), rand(0.3, 1.2), rand(-2, 2), rand(0.5, 0.9), 0.6, 1.6, 0.5, 2, 0.9, 0, 0);
-            if (Math.abs(st.vy) > 3) st.vy = -st.vy * 0.3; else { st.vy = 0; st.phase = 'roll'; }
-          }
-        }
-        // rolls toward the car a quarter faster than the road, capped, so its timing reads differently
-        if (state === 'over') st.roll *= Math.exp(-2.2 * dt);
-        else if (st.cy <= COIL_R + 0.25) st.roll += (Math.min(12, speed * 0.25) - st.roll) * Math.min(1, dt * 3);
-        o.z += st.roll * dt;
-        if (state === 'over') o.z = Math.min(o.z, -(o.hd + CAR_L / 2 + 0.05));
-        st.spin += st.roll / COIL_R * dt;
-        coil.position.set(st.cx, st.cy, 0);
-        coil.rotation.x = st.spin;
+      if (st.t < 0 && o.z >= looseZ) st.t = 0; else if (st.t >= 0) st.t += dt;
+      let u, tilt = 0, tailU;
+      if (st.t < 0) { tailU = COIL_CROSS * (o.z - looseZ) / Math.max(speed, 10); u = tailU + GAP + COIL_W / 2; st.cy = top + COIL_R; }
+      else {
+        const i = Math.min(st.t / fall.step, fall.path.length - 1), A = fall.path[Math.floor(i)], B = fall.path[Math.ceil(i)], k = i % 1;
+        u = lerp(A[0], B[0], k); st.cy = lerp(A[1], B[1], k); tilt = lerp(A[2], B[2], k);
+        tailU = COIL_CROSS * st.t + COIL_PULL * st.t * st.t / 2;
       }
+      st.cx = x0 + d * u;
+      // each time it strikes the road: dust where the edge hits, a jolt for the first blows
+      while (st.hit < fall.hits.length && fall.hits[st.hit][0] <= st.t) {
+        const [, hu, v] = fall.hits[st.hit++];
+        if (v < 2) continue;
+        if (state === 'run') { shake = Math.max(shake, 0.03 * v * clamp(1 + o.z / 130, 0.3, 1)); buzz(Math.round(v * 3)); }
+        for (let i = 0; i < v * 3; i++) emit(x0 + d * hu + rand(-0.6, 0.6), 0.2, o.z + rand(-1, 1), d * rand(0, 4) + rand(-2, 2), rand(0.3, 1.2), rand(-2, 2), rand(0.5, 0.9), 0.6, 1.6, 0.5, 2, 0.9, 0, 0);
+      }
+      // the tailgate is thrown open as the coil reaches it, falls, and swings to rest hanging down
+      if (st.t >= 0 && u - COIL_W / 2 < tailU) {
+        st.gateV += (11 * Math.sin(st.gate) + (st.gate < 1.4 ? 30 : 0) - 1.5 * st.gateV) * dt; st.gate += st.gateV * dt;
+        if (st.gate > 2.9) { st.gate = 2.9; st.gateV *= -0.3; }
+        gate.rotation.z = -st.gate;
+      }
+      // lying flat in the lane it starts to roll at the car, gathering speed up to a quarter of the road's, capped
+      if (state === 'over') st.roll *= Math.exp(-2.2 * dt);
+      else if (st.t > fall.land + 0.35 && Math.abs(tilt) < 0.12) st.roll = Math.min(st.roll + 11 * dt, Math.min(12, speed * 0.25));
+      o.z += st.roll * dt; st.tz -= st.roll * dt;    // the truck stays put on the road while the root follows the coil
+      if (state === 'over' && st.t > fall.exit) o.z = Math.min(o.z, -(o.hd + CAR_L / 2 + 0.05));
+      st.spin += st.roll / COIL_R * dt;
+      rig.position.set(x0 + d * tailU - flip * tail, 0, st.tz);
+      coil.position.set(st.cx, st.cy, 0); coil.rotation.set(st.spin, 0, d * tilt);
       // its shade gathers under it as it comes down
-      coilShade.visible = st.phase !== 'ride'; coilShade.position.x = st.cx;
-      const up = Math.max(0, st.cy - COIL_R); coilShade.material = shadeMat(up > 2 ? 0.1 : up > 0.8 ? 0.2 : 0.32);
-      o.rollV = st.roll;
-      o.h = st.phase === 'ride' ? 0 : st.cy + COIL_R;
+      const up = Math.max(0, st.cy - COIL_R);
+      coilShade.visible = st.t > fall.exit; coilShade.position.x = st.cx; coilShade.material = shadeMat(up > 0.9 ? 0.1 : up > 0.35 ? 0.2 : 0.32);
+      o.h = st.t > fall.exit ? st.cy + COIL_R : 0;
     };
   } else if (kind === 'trailer' && truckProto) {
     const t = new THREE.Mesh(truckProto.geo, truckProto.mat);
@@ -1713,7 +1762,7 @@ function chooseKind(inTunnel) {
   // and never twice in a row
   if (dist > 520 && lastKind !== 'trailer') w.push(['trailer', 1.3 + 3.3 * smooth(30, 52, speed)]);
   // the rolling coil arrives faster than everything else; late-game only, growing with speed, never back to back
-  if (dist > 800 && lastKind !== 'coil') w.push(['coil', 0.8 + 2.2 * smooth(34, 54, speed)]);
+  if (dist > 800 && flatbedProto && lastKind !== 'coil') w.push(['coil', 0.8 + 2.2 * smooth(34, 54, speed)]);
   // past 2 km the container truck also drives across the road, timed to be broadside over the lane
   if (dist > 2000 && truckProto && lastKind !== 'crossing') w.push(['crossing', 1.4 + 1.6 * smooth(44, 56, speed)]);
   // past 5 km it also comes straight down the lane the wrong way
@@ -1877,7 +1926,10 @@ function tick(now) {
     sinceSpawn += dz;
     const P = odo - SPAWN_Z;                              // the road metre a new obstacle would stand on
     if (sinceSpawn >= gap && !nearPortal(P)) {
-      const kind = chooseKind(inTunnelAt(P));
+      let kind = chooseKind(inTunnelAt(P));
+      // the coil truck starts further out at speed, and needs open road there too
+      const coilAhead = kind === 'coil' ? SPAWN_Z - coilSpawnZ() : 0;
+      if (kind === 'coil' && (nearPortal(P + coilAhead) || inTunnelAt(P + coilAhead))) kind = 'tires';
       // the wrong-way truck starts further out so it still arrives when a parked obstacle would
       if (kind === 'wrongway') {
         // the sign shows up first; the truck starts far enough out to reach the car WRONGWAY_LAG road metres later
@@ -1886,10 +1938,10 @@ function tick(now) {
       } else if (kind === 'signs') {
         // set back so a jump over whatever came before has landed before the first board
         spawnObstacle(kind, SPAWN_Z - SIGN_LEAD());
-      } else spawnObstacle(kind, SPAWN_Z);
+      } else spawnObstacle(kind, kind === 'coil' ? SPAWN_Z - coilAhead : SPAWN_Z);
       lastKind = kind; sinceSpawn = 0;
       const minT = clamp(1.25 - dist / 6000, 0.95, 1.25);
-      gap = speed * rand(minT, minT + 0.9) + 16 + (kind === 'trailer' || kind === 'crossing' || kind === 'wrongway' ? 14 : 0) + (kind === 'stalled' ? 2 * truckProto.sizeX : 0) + (kind === 'coil' ? 26 : 0) + (kind === 'wrongway' ? WRONGWAY_LAG : 0)
+      gap = speed * rand(minT, minT + 0.9) + 16 + (kind === 'trailer' || kind === 'crossing' || kind === 'wrongway' ? 14 : 0) + (kind === 'stalled' ? 2 * truckProto.sizeX : 0) + (kind === 'coil' ? 26 + coilAhead : 0) + (kind === 'wrongway' ? WRONGWAY_LAG : 0)
         + (kind === 'signs' ? SIGN_LEAD() + SIGN_STEP + speed * 0.4 : 0);   // and room to jump again after the last one
     }
   }
