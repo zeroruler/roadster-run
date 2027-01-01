@@ -12,8 +12,8 @@
 ## 파일
 
 - `index.html` — 게임 전체 (Three.js r128)
-- `car.js` — 차 모델(GLB)을 base64로 담은 스크립트, 페이지가 비동기로 불러옵니다
-- `car.glb` — 텍스처를 1024px로 줄인 차 모델 원본
+- `car.js` — 장애물로 나오는 차 모델(GLB)을 base64로 담은 스크립트, 페이지가 비동기로 불러옵니다
+- `car.glb` — 텍스처를 1024px로 줄인 장애물 차 모델 원본 (플레이어 로드스터는 `index.html` 안에서 코드로 만듭니다)
 - `suv.js` / `suv.glb` — 장애물용 SUV 모델 (같은 방식)
 - `truck.js` / `truck.glb` — 킥플립으로 넘는 컨테이너 트럭 모델 (같은 방식)
 - `flatbed.js` / `flatbed.glb`, `coil.js` / `coil.glb` — 코일을 싣고 지나가는 평판 트럭과 굴러오는 강철 코일 (같은 방식)
