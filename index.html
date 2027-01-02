@@ -1768,6 +1768,21 @@ const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
 // ---------- game state ----------
 let state = 'idle', introT = 0;
 let speed = 0, worldSpeed = 0, dist = 0, sinceSpawn = 0, gap = 50, lastKind = '', signsSeen = 0;
+// The car is drawn a little higher than it really is, so a jump reads taller; every hit test still uses y.
+// Close to an obstacle whose top is near the car's real height the extra fades out, so a near miss or a clip looks like one.
+const HOP = 0.12;                       // extra height shown, as a share of y
+let hop = 1;                            // how much of it is showing, 0 to 1
+function shownY(dt) {
+  let want = 1;
+  for (const o of obstacles) {
+    const reach = o.hd + CAR_L / 2;
+    if (o.z < -reach - speed * 0.15 || o.z > reach) continue;
+    if (o.boards) want = Math.min(want, 0.15 / (HOP * Math.max(y, 0.1)));      // keep the drawn roof off the hanging boards
+    if (o.h > 0) want = Math.min(want, Math.abs(y + 0.06 - o.h) * 0.5 / (HOP * Math.max(y, 0.1)));
+  }
+  hop += (want - hop) * (1 - Math.exp(-30 * dt));
+  return y * (1 + HOP * hop);
+}
 let y = 0, vy = 0, airborne = false, flipLeft = 0, flipT = 0, flipDir = 1;
 let shake = 0, fovKick = 0, spinV = 0, pitchV = 0, crashDecay = 4, braking = false, overShownAt = 0, overTimer = 0, liftT = 0, flipLiftT = 0, flipTargetV = 0, camY = 0;
 car.root.rotation.y = IDLE_YAW;
@@ -2001,9 +2016,10 @@ function tick(now) {
   if (flipT > 0) flipT = Math.max(0, flipT - dt);
   const fp = flipT > 0 ? 1 - flipT / FLIP : 0;
   const fe = fp < 0.5 ? 2 * fp * fp : 1 - Math.pow(-2 * fp + 2, 2) / 2;
-  car.root.position.y = y;
+  const yShown = shownY(dt);
+  car.root.position.y = yShown;
   contact.material.opacity = 0.32 * Math.max(0, 1 - y / 3);
-  contact.position.y = 0.006 - y;
+  contact.position.y = 0.006 - yShown;
   if (state === 'over') {
     car.tilt.rotation.y += spinV * dt; car.tilt.rotation.z += spinV * 0.3 * dt; spinV *= Math.exp(-1.5 * dt);
     car.tilt.rotation.x += pitchV * dt; pitchV *= Math.exp(-1.1 * dt);                      // thrown back nose-up
@@ -2020,10 +2036,10 @@ function tick(now) {
   // steam jets keep firing briefly after the press
   // launch burst, then a steady hold for as long as the car is airborne with its wheels facing the floor
   const upright = Math.cos(car.tilt.rotation.z) > 0.8;
-  if (jumpJetT > 0) { jumpJetT -= dt; jumpJets(Math.ceil(dt * 620), y, dt, true); }
-  else if (airborne && state === 'run' && upright && y > 0.15) jumpJets(Math.floor(dt * 280 + Math.random()), y, dt);
+  if (jumpJetT > 0) { jumpJetT -= dt; jumpJets(Math.ceil(dt * 620), yShown, dt, true); }
+  else if (airborne && state === 'run' && upright && y > 0.15) jumpJets(Math.floor(dt * 280 + Math.random()), yShown, dt);
   // kickflip jets fire for the whole roll, until the body is level again
-  if (flipT > 0 && state === 'run') flipJets(Math.ceil(dt * 1400), y, dt, car.tilt.rotation.z);
+  if (flipT > 0 && state === 'run') flipJets(Math.ceil(dt * 1400), yShown, dt, car.tilt.rotation.z);
 
   roadTex.offset.y = (roadTex.offset.y + dz / TILE) % 1;
 
